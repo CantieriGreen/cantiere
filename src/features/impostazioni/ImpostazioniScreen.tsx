@@ -351,16 +351,28 @@ function generaPassword(len = 12) {
 function NuovoUtenteDrawer({ open, onClose }: { open: boolean; onClose: () => void }) {
   const toast = useToast()
   const creaM = useCreaUtente()
+  const assegnaM = useSalvaAssegnazioni()
   const [form, setForm] = useState<NuovoUtenteInput>(VUOTO)
   const [mostra, setMostra] = useState(false)
+  const [cantieriScelti, setCantieriScelti] = useState<string[]>([])
+  const inCorso = creaM.isPending || assegnaM.isPending
+  const isCapo = form.ruolo === 'capo_cantiere'
+
+  const toggleCantiere = (id: string) =>
+    setCantieriScelti((s) => (s.includes(id) ? s.filter((x) => x !== id) : [...s, id]))
 
   const set = <K extends keyof NuovoUtenteInput>(k: K, v: NuovoUtenteInput[K]) =>
     setForm((s) => ({ ...s, [k]: v }))
 
-  const chiudi = () => {
-    if (creaM.isPending) return
+  const azzera = () => {
     setForm(VUOTO)
     setMostra(false)
+    setCantieriScelti([])
+  }
+
+  const chiudi = () => {
+    if (inCorso) return
+    azzera()
     onClose()
   }
 
@@ -370,15 +382,38 @@ function NuovoUtenteDrawer({ open, onClose }: { open: boolean; onClose: () => vo
       return toast.error('Indirizzo email non valido')
     if (form.password.length < 8)
       return toast.error('La password deve avere almeno 8 caratteri')
+    const nome = form.nome.trim()
+    let creato: { id: string }
     try {
-      await creaM.mutateAsync({ ...form, nome: form.nome.trim(), email: form.email.trim() })
-      toast.success(`Utente ${form.nome.trim()} creato`)
-      setForm(VUOTO)
-      setMostra(false)
-      onClose()
+      creato = await creaM.mutateAsync({ ...form, nome, email: form.email.trim() })
     } catch (e) {
-      toast.error('Errore: ' + (e instanceof Error ? e.message : 'sconosciuto'))
+      return toast.error('Errore: ' + (e instanceof Error ? e.message : 'sconosciuto'))
     }
+
+    // capo cantiere: assegno subito i cantieri scelti
+    const daAssegnare = isCapo ? cantieriScelti : []
+    if (daAssegnare.length > 0) {
+      try {
+        await assegnaM.mutateAsync({ profileId: creato.id, prima: [], dopo: daAssegnare })
+      } catch (e) {
+        toast.error(
+          `Utente ${nome} creato, ma l'assegnazione dei cantieri non è riuscita (` +
+            (e instanceof Error ? e.message : 'errore sconosciuto') +
+            '). Assegnali con il pulsante Cantieri sulla sua riga.'
+        )
+        azzera()
+        onClose()
+        return
+      }
+    }
+
+    toast.success(
+      daAssegnare.length > 0
+        ? `Utente ${nome} creato con ${daAssegnare.length} ${daAssegnare.length === 1 ? 'cantiere' : 'cantieri'}`
+        : `Utente ${nome} creato`
+    )
+    azzera()
+    onClose()
   }
 
   return (
@@ -389,13 +424,13 @@ function NuovoUtenteDrawer({ open, onClose }: { open: boolean; onClose: () => vo
       subtitle="L'utente potrà accedere subito con email e password"
       footer={
         <div className="flex items-center justify-end gap-3">
-          <Button variant="secondary" onClick={chiudi} disabled={creaM.isPending}>
+          <Button variant="secondary" onClick={chiudi} disabled={inCorso}>
             Annulla
           </Button>
           <Button
             onClick={crea}
-            disabled={creaM.isPending}
-            icon={creaM.isPending ? 'loader-circle' : 'user-plus'}
+            disabled={inCorso}
+            icon={inCorso ? 'loader-circle' : 'user-plus'}
           >
             Crea utente
           </Button>
@@ -471,6 +506,15 @@ function NuovoUtenteDrawer({ open, onClose }: { open: boolean; onClose: () => vo
             <option value="admin">{RUOLO_LABEL.admin}</option>
           </Select>
         </Field>
+        {isCapo && (
+          <Field
+            label={`Cantieri assegnati${cantieriScelti.length > 0 ? ` (${cantieriScelti.length})` : ''}`}
+            span={12}
+            hint="Scegline uno o più: il capo cantiere vedrà solo questi. Si possono cambiare in seguito con il pulsante Cantieri sulla sua riga."
+          >
+            <SceltaCantieri scelti={cantieriScelti} onToggle={toggleCantiere} />
+          </Field>
+        )}
       </form>
     </Drawer>
   )
@@ -484,12 +528,9 @@ function AssegnaCantieriDrawer({
   onClose: () => void
 }) {
   const toast = useToast()
-  const { data: cantieri = [], isLoading } = useCantieriBrevi()
   const { data: assegnazioni = [] } = useAssegnazioni()
   const salvaM = useSalvaAssegnazioni()
   const [scelti, setScelti] = useState<string[]>([])
-  const [cerca, setCerca] = useState('')
-  const [mostraChiusi, setMostraChiusi] = useState(false)
   const [capoCaricato, setCapoCaricato] = useState<string | null>(null)
 
   const prima = capo
@@ -500,8 +541,6 @@ function AssegnaCantieriDrawer({
   if (capo && capoCaricato !== capo.id) {
     setCapoCaricato(capo.id)
     setScelti(prima)
-    setCerca('')
-    setMostraChiusi(false)
   }
 
   const chiudi = () => {
@@ -512,14 +551,6 @@ function AssegnaCantieriDrawer({
 
   const toggle = (id: string) =>
     setScelti((s) => (s.includes(id) ? s.filter((x) => x !== id) : [...s, id]))
-
-  const q = cerca.trim().toLowerCase()
-  const visibili = cantieri.filter((c) => {
-    // un cantiere chiuso gia' assegnato resta sempre visibile, per poterlo togliere
-    if (c.stato === 'chiuso' && !mostraChiusi && !scelti.includes(c.id)) return false
-    if (!q) return true
-    return c.codice.toLowerCase().includes(q) || c.nome.toLowerCase().includes(q)
-  })
 
   const salva = async () => {
     if (!capo) return
@@ -567,57 +598,90 @@ function AssegnaCantieriDrawer({
         </div>
       }
     >
-      <div className="space-y-3">
-        <Input
-          leftIcon="search"
-          placeholder="Cerca per codice o nome"
-          value={cerca}
-          onChange={(e) => setCerca(e.target.value)}
-        />
-        <label className="flex items-center gap-2 text-sm text-ink-soft select-none">
-          <input
-            type="checkbox"
-            checked={mostraChiusi}
-            onChange={(e) => setMostraChiusi(e.target.checked)}
-          />
-          Mostra anche i cantieri chiusi
-        </label>
-
-        {isLoading ? (
-          <div className="py-10 text-center">
-            <Icon name="loader-circle" size={22} className="animate-spin text-navy-600 mx-auto" />
-          </div>
-        ) : visibili.length === 0 ? (
-          <p className="text-sm text-ink-soft py-6 text-center">Nessun cantiere trovato.</p>
-        ) : (
-          <div className="border border-line rounded-lg overflow-hidden">
-            {visibili.map((c, i) => {
-              const st = STATO_CANTIERE[c.stato]
-              const on = scelti.includes(c.id)
-              return (
-                <label
-                  key={c.id}
-                  className={`flex items-center gap-3 px-3 py-2.5 cursor-pointer transition ${
-                    i > 0 ? 'border-t border-line' : ''
-                  } ${on ? 'bg-navy-50/60' : 'hover:bg-canvas'}`}
-                >
-                  <input type="checkbox" checked={on} onChange={() => toggle(c.id)} />
-                  <div className="flex-1 min-w-0">
-                    <div className="text-sm text-ink truncate">{c.nome}</div>
-                    <div className="text-xs text-ink-soft font-mono">{c.codice}</div>
-                  </div>
-                  {c.manutenzione && (
-                    <Badge tone="good" icon="wrench">
-                      Manutenzione
-                    </Badge>
-                  )}
-                  <Badge tone={st.tone}>{st.label}</Badge>
-                </label>
-              )
-            })}
-          </div>
-        )}
-      </div>
+      <SceltaCantieri scelti={scelti} onToggle={toggle} />
     </Drawer>
+  )
+}
+
+/**
+ * Elenco dei cantieri da spuntare (commessa e manutenzione), con ricerca.
+ * I cantieri chiusi sono nascosti, salvo quelli gia' selezionati.
+ * Usato in "Nuovo utente" e in "Cantieri assegnati".
+ */
+function SceltaCantieri({
+  scelti,
+  onToggle,
+}: {
+  scelti: string[]
+  onToggle: (id: string) => void
+}) {
+  const { data: cantieri = [], isLoading } = useCantieriBrevi()
+  const [cerca, setCerca] = useState('')
+  const [mostraChiusi, setMostraChiusi] = useState(false)
+
+  const q = cerca.trim().toLowerCase()
+  const visibili = cantieri.filter((c) => {
+    // un cantiere chiuso gia' selezionato resta sempre visibile, per poterlo togliere
+    if (c.stato === 'chiuso' && !mostraChiusi && !scelti.includes(c.id)) return false
+    if (!q) return true
+    return c.codice.toLowerCase().includes(q) || c.nome.toLowerCase().includes(q)
+  })
+
+  return (
+    <div className="space-y-3">
+      <Input
+        leftIcon="search"
+        placeholder="Cerca per codice o nome"
+        value={cerca}
+        onChange={(e) => setCerca(e.target.value)}
+        // dentro il modulo "Nuovo utente" Invio non deve creare l'utente
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') e.preventDefault()
+        }}
+      />
+      <label className="flex items-center gap-2 text-sm text-ink-soft select-none">
+        <input
+          type="checkbox"
+          checked={mostraChiusi}
+          onChange={(e) => setMostraChiusi(e.target.checked)}
+        />
+        Mostra anche i cantieri chiusi
+      </label>
+
+      {isLoading ? (
+        <div className="py-10 text-center">
+          <Icon name="loader-circle" size={22} className="animate-spin text-navy-600 mx-auto" />
+        </div>
+      ) : visibili.length === 0 ? (
+        <p className="text-sm text-ink-soft py-6 text-center">Nessun cantiere trovato.</p>
+      ) : (
+        <div className="border border-line rounded-lg overflow-hidden max-h-[360px] overflow-y-auto scroll-thin">
+          {visibili.map((c, i) => {
+            const st = STATO_CANTIERE[c.stato]
+            const on = scelti.includes(c.id)
+            return (
+              <label
+                key={c.id}
+                className={`flex items-center gap-3 px-3 py-2.5 cursor-pointer transition ${
+                  i > 0 ? 'border-t border-line' : ''
+                } ${on ? 'bg-navy-50/60' : 'hover:bg-canvas'}`}
+              >
+                <input type="checkbox" checked={on} onChange={() => onToggle(c.id)} />
+                <div className="flex-1 min-w-0">
+                  <div className="text-sm text-ink truncate">{c.nome}</div>
+                  <div className="text-xs text-ink-soft font-mono">{c.codice}</div>
+                </div>
+                {c.manutenzione && (
+                  <Badge tone="good" icon="wrench">
+                    Manutenzione
+                  </Badge>
+                )}
+                <Badge tone={st.tone}>{st.label}</Badge>
+              </label>
+            )
+          })}
+        </div>
+      )}
+    </div>
   )
 }
