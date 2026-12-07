@@ -52,8 +52,8 @@ export type NuovoUtenteInput = {
 }
 
 /** Chiama una Edge Function e restituisce un errore leggibile in italiano. */
-async function invocaFunzione(nome: string, body: Record<string, unknown>): Promise<void> {
-  const { error } = await supabase.functions.invoke(nome, { body })
+async function invocaFunzione<T = unknown>(nome: string, body: Record<string, unknown>): Promise<T> {
+  const { data, error } = await supabase.functions.invoke(nome, { body })
   if (error) {
     let dettaglio = error.message
     try {
@@ -64,13 +64,15 @@ async function invocaFunzione(nome: string, body: Record<string, unknown>): Prom
     }
     throw new Error(dettaglio)
   }
+  return data as T
 }
 
-/** Crea un utente tramite la Edge Function utenti-crea (solo admin). */
+/** Crea un utente tramite la Edge Function utenti-crea (solo admin); restituisce il suo id. */
 export function useCreaUtente() {
   const qc = useQueryClient()
   return useMutation({
-    mutationFn: (input: NuovoUtenteInput) => invocaFunzione('utenti-crea', input),
+    mutationFn: (input: NuovoUtenteInput) =>
+      invocaFunzione<{ id: string }>('utenti-crea', input),
     onSuccess: () => qc.invalidateQueries({ queryKey: ['profili'] }),
   })
 }
@@ -82,8 +84,9 @@ export function useCreaUtente() {
 export function useCambiaStatoUtente() {
   const qc = useQueryClient()
   return useMutation({
-    mutationFn: (input: { id: string; attivo: boolean }) =>
-      invocaFunzione('utenti-stato', input),
+    mutationFn: async (input: { id: string; attivo: boolean }): Promise<void> => {
+      await invocaFunzione('utenti-stato', input)
+    },
     onSuccess: () => qc.invalidateQueries({ queryKey: ['profili'] }),
   })
 }
